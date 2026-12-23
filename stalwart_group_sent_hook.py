@@ -61,6 +61,16 @@ def alias_address(alias: Any, domains: dict[str, str]) -> str | None:
     return normalize_address(f"{name}@{domain}") if domain else None
 
 
+class GroupAccountSubmission(Exception):
+    """The submission was made in a group account itself, not by a user over SMTP.
+
+    Group accounts cannot log in to SMTP. Stalwart reports the account a JMAP
+    EmailSubmission was made in as the SASL login, so a group address here means
+    a member sent from the shared mailbox in a JMAP client (e.g. Bulwark). Such
+    clients store their own Sent copy, so the hook must not add another one.
+    """
+
+
 class StalwartClient:
     def __init__(self) -> None:
         self.admin_account_id = required_environment("STALWART_ADMIN_ACCOUNT_ID")
@@ -244,10 +254,7 @@ class StalwartClient:
             principal = self._principals.get(normalize_address(login))
             if principal is None:
                 if normalize_address(login) in self._destinations:
-                    raise PermissionError(
-                        f"SMTP login {login} is a group address, not a user account; "
-                        "the client should log in with the member's own account"
-                    )
+                    raise GroupAccountSubmission(login)
                 raise PermissionError(f"authenticated principal is not a Stalwart user: {login}")
             principal_id, member_group_ids = principal
             if principal_id != destination[0] and destination[0] not in member_group_ids:
@@ -336,11 +343,21 @@ def handle_hook(payload: dict[str, Any]) -> None:
     header_from = from_address(message)
     if not header_from:
         return
-    destination = CLIENT.destination_for(login, header_from)
+    queue_id = str((context.get("queue") or {}).get("id") or "unknown")
+    try:
+        destination = CLIENT.destination_for(login, header_from)
+    except GroupAccountSubmission:
+        LOG.info(
+            "skipped queue=%s login=%s from=%s: JMAP submission from the group account, "
+            "the client stores its own Sent copy",
+            queue_id,
+            login,
+            header_from,
+        )
+        return
     if destination is None:
         return
 
-    queue_id = str((context.get("queue") or {}).get("id") or "unknown")
     account_id, mailbox_id, _primary = destination
     CLIENT.import_email(account_id, mailbox_id, reconstruct_message(message, queue_id))
     LOG.info("stored group Sent copy queue=%s login=%s from=%s", queue_id, login, header_from)
