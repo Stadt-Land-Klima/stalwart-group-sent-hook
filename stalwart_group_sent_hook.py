@@ -26,6 +26,8 @@ from urllib.request import Request, urlopen
 LOG = logging.getLogger("group-sent-hook")
 MAX_REQUEST_BYTES = 120 * 1024 * 1024
 CACHE_SECONDS = 300
+RETRY_SECONDS = 60
+
 
 def normalize_address(value: str) -> str:
     return value.strip().lower()
@@ -38,64 +40,25 @@ def required_environment(name: str) -> str:
     return value
 
 
-def load_group_addresses() -> dict[str, tuple[str, ...]]:
-    """Load primary local parts and their aliases from GROUP_SENT_GROUPS.
-
-    The value is a JSON object, for example
-    ``{"support": ["help", "contact"], "sales": []}``.
-    Each primary local part is included automatically, so listing it again as
-    an alias is harmless.
-    """
-    try:
-        configured = json.loads(required_environment("GROUP_SENT_GROUPS"))
-    except json.JSONDecodeError as error:
-        raise RuntimeError("GROUP_SENT_GROUPS must be a JSON object") from error
-    if not isinstance(configured, dict) or not configured:
-        raise RuntimeError("GROUP_SENT_GROUPS must be a non-empty JSON object")
-
-    groups: dict[str, tuple[str, ...]] = {}
-    owners: dict[str, str] = {}
-    for primary, aliases in configured.items():
-        if (
-            not isinstance(primary, str)
-            or not primary.strip()
-            or "@" in primary
-            or any(character.isspace() for character in primary)
-        ):
-            raise RuntimeError("GROUP_SENT_GROUPS keys must be non-empty local parts")
-        if not isinstance(aliases, list) or not all(isinstance(alias, str) for alias in aliases):
-            raise RuntimeError("GROUP_SENT_GROUPS values must be arrays of local parts")
-        local_parts = (primary, *aliases)
-        if any(
-            not part.strip() or "@" in part or any(character.isspace() for character in part)
-            for part in local_parts
-        ):
-            raise RuntimeError("GROUP_SENT_GROUPS local parts must be non-empty and cannot contain @")
-        for local_part in local_parts:
-            normalized = normalize_address(local_part)
-            previous_owner = owners.setdefault(normalized, primary)
-            if previous_owner != primary:
-                raise RuntimeError(
-                    f"GROUP_SENT_GROUPS local part {local_part!r} belongs to both "
-                    f"{previous_owner!r} and {primary!r}"
-                )
-        groups[primary] = tuple(local_parts)
-    return groups
+def alias_entries(account: dict[str, Any]) -> list[Any]:
+    """Return an account's aliases; Stalwart serialises them as {"0": {...}}."""
+    aliases = account.get("aliases") or []
+    return list(aliases.values()) if isinstance(aliases, dict) else list(aliases)
 
 
-DOMAIN = required_environment("GROUP_SENT_DOMAIN")
-GROUP_ADDRESSES = load_group_addresses()
-
-
-def address(local_part: str) -> str:
-    return f"{local_part}@{DOMAIN}"
-
-
-ALIAS_TO_PRIMARY = {
-    normalize_address(address(alias)): address(primary)
-    for primary, aliases in GROUP_ADDRESSES.items()
-    for alias in aliases
-}
+def alias_address(alias: Any, domains: dict[str, str]) -> str | None:
+    """Turn one alias entry into a full address, or None if it is disabled/unusable."""
+    if isinstance(alias, str):
+        return normalize_address(alias) if "@" in alias else None
+    if not isinstance(alias, dict) or alias.get("enable") is False:
+        return None
+    name = alias.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    if "@" in name:
+        return normalize_address(name)
+    domain = domains.get(str(alias.get("domainId")))
+    return normalize_address(f"{name}@{domain}") if domain else None
 
 
 class StalwartClient:
@@ -107,8 +70,10 @@ class StalwartClient:
         )
         credential = required_environment("STALWART_RECOVERY_ADMIN")
         self.authorization = "Basic " + base64.b64encode(credential.encode("utf-8")).decode("ascii")
-        self._destinations: dict[str, tuple[str, str]] = {}
-        self._principals: dict[str, set[str]] = {}
+        self._destinations: dict[str, tuple[str, str, str]] = {}
+        self._principals: dict[str, tuple[str, set[str]]] = {}
+        self._summary: dict[str, str] = {}
+        self._loaded = False
         self._cache_deadline = 0.0
         self._lock = threading.Lock()
 
@@ -137,6 +102,7 @@ class StalwartClient:
         return self.request_json(self.jmap_url, body, "application/json")
 
     def refresh_destinations(self) -> None:
+        """Rebuild the From-address map from Stalwart's group accounts and their aliases."""
         response = self.jmap(
             [
                 [
@@ -160,60 +126,133 @@ class StalwartClient:
             ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"],
         )
         accounts = response["methodResponses"][1][1]["list"]
-        wanted = set(ALIAS_TO_PRIMARY.values())
-        account_ids = {
-            normalize_address(item["emailAddress"]): item["id"]
-            for item in accounts
-            if item.get("@type") == "Group" and item.get("emailAddress") in wanted
-        }
-        if set(account_ids) != {normalize_address(item) for item in wanted}:
-            missing = sorted({normalize_address(item) for item in wanted} - set(account_ids))
-            raise RuntimeError(f"Stalwart group account lookup incomplete: {', '.join(missing)}")
 
-        principals: dict[str, set[str]] = {}
+        # Alias entries only carry a domainId; learn the domain names from the
+        # accounts' primary addresses.
+        domains: dict[str, str] = {}
+        for item in accounts:
+            email, domain_id = item.get("emailAddress"), item.get("domainId")
+            if isinstance(email, str) and "@" in email and domain_id is not None:
+                domains[str(domain_id)] = normalize_address(email.rsplit("@", 1)[1])
+
+        principals: dict[str, tuple[str, set[str]]] = {}
         for item in accounts:
             if item.get("@type") != "User":
                 continue
-            identifiers = [item.get("emailAddress"), item.get("name"), *(item.get("aliases") or [])]
+            identifiers = [
+                item.get("emailAddress"),
+                item.get("name"),
+                *(alias_address(alias, domains) for alias in alias_entries(item)),
+            ]
             group_ids = {str(group_id) for group_id in (item.get("memberGroupIds") or [])}
             for identifier in identifiers:
                 if isinstance(identifier, str) and identifier.strip():
-                    principals[normalize_address(identifier)] = group_ids
+                    principals[normalize_address(identifier)] = (str(item["id"]), group_ids)
 
-        destinations: dict[str, tuple[str, str]] = {}
-        for primary_address, account_id in account_ids.items():
+        groups = [
+            item
+            for item in accounts
+            if item.get("@type") == "Group"
+            and isinstance(item.get("emailAddress"), str)
+            and "@" in item["emailAddress"]
+        ]
+        sent_mailboxes: dict[str, str] = {}
+        if groups:
             mailboxes = self.jmap(
-                [["Mailbox/get", {"accountId": account_id}, "mailboxes"]],
+                [["Mailbox/get", {"accountId": str(item["id"])}, str(item["id"])] for item in groups],
                 ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
             )
-            sent = next(
-                (
-                    mailbox["id"]
-                    for mailbox in mailboxes["methodResponses"][0][1]["list"]
-                    if mailbox.get("role") == "sent"
-                ),
-                None,
-            )
+            for method, result, call_id in mailboxes["methodResponses"]:
+                if method != "Mailbox/get":
+                    LOG.warning("Mailbox/get for group account %s failed: %s", call_id, result)
+                    continue
+                sent = next(
+                    (mailbox["id"] for mailbox in result["list"] if mailbox.get("role") == "sent"),
+                    None,
+                )
+                if sent is not None:
+                    sent_mailboxes[call_id] = sent
+
+        # From address -> (group account id, Sent mailbox id, group primary address)
+        destinations: dict[str, tuple[str, str, str]] = {}
+        owners: dict[str, str] = {}
+        conflicts: set[str] = set()
+        for item in groups:
+            account_id = str(item["id"])
+            primary = normalize_address(item["emailAddress"])
+            sent = sent_mailboxes.get(account_id)
             if sent is None:
-                raise RuntimeError(f"Stalwart group {primary_address} has no Sent Items mailbox")
-            destinations[primary_address] = (account_id, sent)
+                LOG.warning("Stalwart group %s has no Sent Items mailbox; skipping it", primary)
+                continue
+            addresses = {primary}
+            for alias in alias_entries(item):
+                alias_addr = alias_address(alias, domains)
+                if alias_addr is None:
+                    if not (isinstance(alias, dict) and alias.get("enable") is False):
+                        LOG.warning("ignoring unusable alias %r of group %s", alias, primary)
+                    continue
+                addresses.add(alias_addr)
+            for addr in addresses:
+                if owners.setdefault(addr, primary) != primary:
+                    conflicts.add(addr)
+                destinations[addr] = (account_id, sent, primary)
+        for addr in sorted(conflicts):
+            LOG.warning("address %s belongs to more than one group; ignoring it", addr)
+            destinations.pop(addr, None)
+
+        summary = {
+            addr: destination[2] for addr, destination in destinations.items()
+        }
+        if summary != self._summary:
+            by_group: dict[str, list[str]] = {}
+            for addr, primary in sorted(summary.items()):
+                by_group.setdefault(primary, []).append(addr)
+            LOG.info(
+                "group addresses: %s",
+                "; ".join(f"{primary} <- {', '.join(addrs)}" for primary, addrs in sorted(by_group.items())),
+            )
+            self._summary = summary
 
         self._destinations = destinations
         self._principals = principals
+        self._loaded = True
         self._cache_deadline = time.monotonic() + CACHE_SECONDS
 
-    def destination_for(self, login: str, primary_address: str) -> tuple[str, str]:
+    def _ensure_fresh(self) -> None:
+        if time.monotonic() < self._cache_deadline:
+            return
+        try:
+            self.refresh_destinations()
+        except Exception:
+            if not self._loaded:
+                raise
+            # Keep serving the last good group list while Stalwart is unavailable.
+            self._cache_deadline = time.monotonic() + RETRY_SECONDS
+            LOG.exception("Stalwart account refresh failed; keeping the previous group list")
+
+    def refresh(self) -> None:
         with self._lock:
-            if time.monotonic() >= self._cache_deadline:
-                self.refresh_destinations()
-            destination = self._destinations[normalize_address(primary_address)]
+            self.refresh_destinations()
+
+    def destination_for(self, login: str, header_from: str) -> tuple[str, str, str] | None:
+        """Return the group Sent destination for header_from, or None if it is no group address."""
+        with self._lock:
+            self._ensure_fresh()
+            destination = self._destinations.get(normalize_address(header_from))
+            if destination is None:
+                return None
             principal = self._principals.get(normalize_address(login))
             if principal is None:
+                if normalize_address(login) in self._destinations:
+                    raise PermissionError(
+                        f"SMTP login {login} is a group address, not a user account; "
+                        "the client should log in with the member's own account"
+                    )
                 raise PermissionError(f"authenticated principal is not a Stalwart user: {login}")
-            member_group_ids = principal
-            if destination[0] not in member_group_ids:
+            principal_id, member_group_ids = principal
+            if principal_id != destination[0] and destination[0] not in member_group_ids:
                 raise PermissionError(
-                    f"authenticated principal is not a member of {primary_address}"
+                    f"authenticated principal {login} is not a member of {destination[2]}"
                 )
             return destination
 
@@ -297,12 +336,12 @@ def handle_hook(payload: dict[str, Any]) -> None:
     header_from = from_address(message)
     if not header_from:
         return
-    primary = ALIAS_TO_PRIMARY.get(header_from)
-    if primary is None:
+    destination = CLIENT.destination_for(login, header_from)
+    if destination is None:
         return
 
     queue_id = str((context.get("queue") or {}).get("id") or "unknown")
-    account_id, mailbox_id = CLIENT.destination_for(login, primary)
+    account_id, mailbox_id, _primary = destination
     CLIENT.import_email(account_id, mailbox_id, reconstruct_message(message, queue_id))
     LOG.info("stored group Sent copy queue=%s login=%s from=%s", queue_id, login, header_from)
 
@@ -353,6 +392,10 @@ def main() -> None:
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
     host = os.environ.get("LISTEN_HOST", "0.0.0.0")
     port = int(os.environ.get("LISTEN_PORT", "8080"))
+    try:
+        CLIENT.refresh()
+    except Exception:  # Stalwart may still be starting; the first hook call retries
+        LOG.exception("initial Stalwart account lookup failed")
     server = ThreadingHTTPServer((host, port), Handler)
     LOG.info("listening on %s:%s", host, port)
     server.serve_forever()

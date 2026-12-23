@@ -1,6 +1,6 @@
 # Stalwart group Sent Items hook
 
-This small HTTP service is a [Stalwart](https://stalw.art/) MTA `DATA` hook. When an authenticated user submits a message whose `From` address is a configured group address or alias, it imports a copy into that group's Sent Items mailbox.
+This small HTTP service is a [Stalwart](https://stalw.art/) MTA `DATA` hook. When an authenticated user submits a message whose `From` address is a Stalwart group address or one of its aliases, it imports a copy into that group's Sent Items mailbox.
 
 The SMTP transaction always succeeds even if the copy cannot be stored. Failures are written to the hook container log, so monitor that log.
 
@@ -8,7 +8,7 @@ The SMTP transaction always succeeds even if the copy cannot be stored. Failures
 
 - A running Stalwart server with JMAP enabled.
 - Group accounts with a mailbox whose role is `sent`.
-- A Stalwart administrator/service credential permitted to query accounts, retrieve mailboxes, upload blobs, and import email. A restricted credential needs the corresponding Account query/get and JMAP mailbox-get, blob-upload, and email-import permissions.
+- A Stalwart administrator/service credential permitted to query accounts, retrieve mailboxes, upload blobs, and import email. The hook reads every account to find groups, their aliases and members, so a restricted credential needs the corresponding Account query/get and JMAP mailbox-get, blob-upload, and email-import permissions.
 - Docker and Docker Compose, or another way to run the included Docker image.
 
 ## Configure and run
@@ -23,16 +23,9 @@ The SMTP transaction always succeeds even if the copy cannot be stored. Failures
 
    Put the random value in `GROUP_SENT_HOOK_TOKEN`. `STALWART_ADMIN_ACCOUNT_ID` is the account ID used for Stalwart's `x:Account/query` call; it is not necessarily the administrator's email address.
 
-2. Set the group configuration in `.env`.
+2. There is no group list to maintain. Every 5 minutes, the hook reads all Stalwart group accounts (`x:Account/get`). Each group's primary address and enabled aliases become accepted `From` addresses for that group's Sent Items. A new group or alias, for example one synced from LDAP, is picked up at the next refresh. When the list changes, the hook logs the new one as `group addresses: ...`.
 
-   `GROUP_SENT_DOMAIN` is the domain used for all configured local parts. `GROUP_SENT_GROUPS` is JSON mapping the primary local part of each group mailbox to allowed `From` aliases. The primary local part is always included automatically:
-
-   ```dotenv
-   GROUP_SENT_DOMAIN=example.org
-   GROUP_SENT_GROUPS={"support":["help","contact"],"sales":[]}
-   ```
-
-   Here messages sent as `support@example.org`, `help@example.org`, or `contact@example.org` are copied to `support@example.org`'s Sent Items. The submitting user must be a member of the target group. [Group accounts cannot authenticate to Stalwart mail protocols; members access the group mailbox as a shared folder.](https://www.stalw.art/docs/auth/principals/group/)
+   Messages sent as `support@example.org` or as one of its aliases, such as `help@example.org`, are copied to `support@example.org`'s Sent Items. The submitting user must be a member of the target group. [Group accounts cannot authenticate to Stalwart mail protocols; members access the group mailbox as a shared folder.](https://www.stalw.art/docs/auth/principals/group/) The hook skips a group that has no `sent` mailbox, and ignores an address that belongs to more than one group. Both cases are logged. If Stalwart can't be reached during a refresh, the hook keeps the last list it read and tries again after 60 seconds.
 
 3. Set `STALWART_DOCKER_NETWORK` to the name of the existing Docker network that contains Stalwart. List network names with `docker network ls`. The included Compose file joins that external network. With a service named `stalwart`, the default `STALWART_JMAP_URL` and `STALWART_UPLOAD_URL` work as-is. Otherwise set them to the reachable JMAP and upload endpoints.
 
@@ -71,4 +64,4 @@ See Stalwart's [MTA Hooks documentation](https://www.stalw.art/docs/mta/filter/m
 
 ## Troubleshooting
 
-`docker compose logs group-sent-hook` shows failed imports. Common causes are an unreachable JMAP URL, an invalid administrator account ID, missing group Sent Items mailboxes, or a sender that is not a member of the target group. These errors do not reject the original email by design.
+`docker compose logs group-sent-hook` shows failed imports. Common causes are an unreachable JMAP URL, a mail client that logs in with the group address instead of the member's own account, an invalid administrator account ID, missing group Sent Items mailboxes, or a sender that is not a member of the target group. These errors do not reject the original email by design.
